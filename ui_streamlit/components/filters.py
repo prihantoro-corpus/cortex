@@ -96,6 +96,9 @@ def render_xml_restriction_filters(db_path, view_name, corpus_name=None):
                 st.caption("No restrictions applied.")
                 
             return selected_filters
+    except Exception as e:
+        st.warning(f"Restricted search filters unavailable: {e}")
+        return None
     finally:
         if con is not None:
             con.close()
