@@ -40,7 +40,7 @@ def render_ngram_view():
             # Deferred execution flag for NL modes (query runs AFTER XML filters are rendered)
             _deferred_ngram_query = None
 
-            tab_simple, tab_advanced = st.tabs(["Simple", "Advanced"])
+            tab_simple, tab_advanced, tab_pattern_gram = st.tabs(["Simple", "Advanced", "Pattern Gram"])
 
             with tab_simple:
                 n_val_simple = st.slider("N-Gram Size (N)", 2, 5, 2, key="ngram_n_simple")
@@ -61,6 +61,21 @@ def render_ngram_view():
                          source='simple'
                      )
                      st.rerun()
+
+            with tab_pattern_gram:
+                target_word_pg = st.text_input("Target Word", placeholder="e.g. bank", key="ngram_pattern_target")
+                min_n_pg, max_n_pg = st.slider("N-Gram Range", 2, 5, (2, 4), key="ngram_pattern_range")
+                if st.button("Generate Pattern Grams", type="primary", key="btn_generate_pattern_gram", use_container_width=True):
+                    if not target_word_pg or not target_word_pg.strip():
+                        st.warning("Please enter a target word.")
+                    else:
+                        target_clean = target_word_pg.strip().lower()
+                        with st.spinner(f"Generating {min_n_pg}-{max_n_pg} pattern grams for '{target_word_pg.strip()}'..."):
+                            pg_data = extract_pattern_grams(corpus_path, target_clean, min_n_pg, max_n_pg)
+                        st.session_state['ngram_pattern_cloud_data'] = pg_data
+                        st.session_state['ngram_pattern_target_last'] = target_word_pg.strip()
+                        st.session_state['ngram_active_mode'] = 'pattern_gram'
+                        st.rerun()
 
             with tab_advanced:
                 # 1. Configuration
@@ -272,7 +287,65 @@ def render_ngram_view():
                             run_ngram_query('secondary', comp_path, comp_name, n_val, filters_secondary, skip_punc, global_basis, positional_bases_secondary, neg_filter, xml_where_2, xml_params_2)
 
             # 3. Results
-            if not comp_mode:
+            if st.session_state.get('ngram_active_mode') == 'pattern_gram' and st.session_state.get('ngram_pattern_cloud_data') is not None:
+                pg_data = st.session_state['ngram_pattern_cloud_data']
+                target_label = st.session_state.get('ngram_pattern_target_last', '')
+                st.subheader(f"Pattern Grams for '{target_label}'")
+
+                all_patterns = pg_data.get('all_patterns', [])
+                by_n = pg_data.get('by_n', {})
+
+                if not all_patterns:
+                    st.info(f"No pattern grams found for '{target_label}'.")
+                else:
+                    # Word-cloud-like summary: font size scaled by aggregate frequency, hover shows instances
+                    top_cloud = all_patterns[:45]
+                    freqs = [p['freq'] for p in top_cloud]
+                    min_f, max_f = min(freqs), max(freqs)
+                    span_f = max(max_f - min_f, 1)
+
+                    palette = ["#4ECDC4", "#FF6B6B", "#FFD93D", "#95E1D3", "#A8E6CF", "#74B9FF", "#FD79A8"]
+                    cloud_items = []
+                    for idx_p, p in enumerate(top_cloud):
+                        ratio = (p['freq'] - min_f) / span_f
+                        font_em = 0.85 + ratio * 1.25
+                        color = palette[idx_p % len(palette)]
+                        instances_tip = "&#10;".join(
+                            f"{inst} ({cnt})" for inst, cnt in p['instances'][:8]
+                        )
+                        tooltip = f"Freq: {p['freq']}&#10;Instances:&#10;{instances_tip}"
+                        cloud_items.append(
+                            f'<span title="{tooltip}" style="font-size: {font_em:.2f}em; color: {color}; '
+                            f'background: {color}18; border: 1px solid {color}44; padding: 4px 10px; '
+                            f'border-radius: 6px; cursor: help; display: inline-block; line-height: 1.3;">'
+                            f'{p["pattern"]} <sup style="font-size:0.6em; opacity:0.75;">{p["freq"]}</sup></span>'
+                        )
+
+                    cloud_html = (
+                        '<div style="background: #1a1a2e; padding: 16px; border-radius: 8px; '
+                        'display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px;">'
+                        + "".join(cloud_items)
+                        + '</div>'
+                    )
+                    st.markdown(cloud_html, unsafe_allow_html=True)
+                    st.caption("Hover over any pattern gram to see its top corpus instances.")
+
+                    # List of patterns below, grouped by N
+                    for n_i, pat_list in sorted(by_n.items()):
+                        with st.expander(f"{n_i}-Gram Patterns ({len(pat_list):,} patterns)", expanded=True):
+                            if not pat_list:
+                                st.info("No patterns found.")
+                            else:
+                                rows_df = pd.DataFrame([
+                                    {
+                                        "Pattern": p['pattern'],
+                                        "Aggregate Freq": p['freq'],
+                                        "Top Instances": "; ".join(f"{inst} ({cnt})" for inst, cnt in p['instances'][:5])
+                                    }
+                                    for p in pat_list[:100]
+                                ])
+                                st.dataframe(rows_df, use_container_width=True, hide_index=True)
+            elif not comp_mode:
                 df_results = st.session_state.get('last_ngram_results_primary')
                 if df_results is not None:
                     n_size = df_results.attrs.get('n', n_val if 'n_val' in locals() else 2)
@@ -356,6 +429,63 @@ def format_ngram_to_concordance_query(ngram_str, positional_bases=None, global_b
             query_parts.append(tok)
             
     return " ".join(query_parts)
+
+
+def extract_pattern_grams(corpus_path, target_clean, min_n, max_n):
+    """Extract POS-mixed pattern grams around target_clean for n in [min_n, max_n]."""
+    import duckdb
+    from collections import Counter, defaultdict
+
+    con = duckdb.connect(corpus_path, read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT _token_low, pos FROM corpus "
+            "WHERE regexp_matches(_token_low, '^[a-zA-Z0-9]')"
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_n = {}
+    all_patterns_map = {}
+
+    for n_i in range(min_n, max_n + 1):
+        pat_counts = Counter()
+        pat_instances = defaultdict(Counter)
+
+        for idx in range(len(rows) - n_i + 1):
+            window = rows[idx : idx + n_i]
+            if not any(tok == target_clean for tok, _ in window):
+                continue
+
+            pat_parts = []
+            inst_parts = []
+            for tok, pos in window:
+                inst_parts.append(tok)
+                if tok == target_clean:
+                    pat_parts.append(target_clean.upper())
+                else:
+                    pat_parts.append(pos if pos else tok)
+
+            pat_str = " + ".join(pat_parts)
+            inst_str = " ".join(inst_parts)
+            pat_counts[pat_str] += 1
+            pat_instances[pat_str][inst_str] += 1
+
+        n_list = []
+        for pat_str, freq in pat_counts.most_common():
+            entry = {
+                'n': n_i,
+                'pattern': pat_str,
+                'freq': freq,
+                'instances': pat_instances[pat_str].most_common(10)
+            }
+            n_list.append(entry)
+            all_patterns_map[pat_str] = entry
+
+        by_n[n_i] = n_list
+
+    all_patterns = sorted(all_patterns_map.values(), key=lambda x: x['freq'], reverse=True)
+    return {'all_patterns': all_patterns, 'by_n': by_n}
 
 
 def run_ngram_query(identifier, path, name, n, filters, skip_punc, basis, positional_bases, neg_filter, xml_where, xml_params, source='advanced'):
